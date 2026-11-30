@@ -1,0 +1,236 @@
+// Joining a house and keeping in step with it.
+//
+// The web app is one more phone in the house. It joins with a one-time code from a phone that
+// is already in, and from then on proves itself with its own id and secret. It keeps the whole
+// house on the phone it runs on, so finding and looking work with no signal; a sync sends what
+// changed here and takes in what changed elsewhere.
+//
+// This talks to the same `backroom_…` functions the iPhone app does, with the same bodies.
+
+import { buildHouse, sameId } from './house.js';
+
+const WORDS = {
+  notAllowed: "This phone isn't part of the house any more.",
+  inviteNotValid: 'That code has been used or has run out. Ask for a new one.',
+  tooMuch: 'The cloud is full for this house.',
+  badRequest: 'The cloud did not accept that.',
+  offline: 'No internet. It will catch up when there is.',
+  timedOut: 'The cloud took too long. It will try again.',
+  server: 'The cloud could not be reached. It will try again.',
+};
+
+/** The cloud said no, or could not be asked. `code` says which; `message` is for the person. */
+export class CloudRefusal extends Error {
+  constructor(code) {
+    super(WORDS[code] ?? WORDS.server);
+    this.name = 'CloudRefusal';
+    this.code = WORDS[code] ? code : 'server';
+  }
+}
+
+/** Rows or stock changes in one call. The last rows and the first changes share a call, and the server takes at most 500. */
+const BATCH = 240;
+const JOIN_MARK = 'BRJOIN1:';
+
+/** What is kept on the phone. Everything here can be written out as JSON and read back. */
+export function newState() {
+  return {
+    /** This phone in the house: { house, houseName, device, secret, name }. */
+    identity: null,
+    /** Every row known, by "kind/id": the newest edit of each. */
+    rows: {},
+    /** Every stock event known, by id: this phone's and everyone else's. */
+    events: {},
+    /** Rows and events made here that the cloud has not got yet. */
+    unsentRows: [],
+    unsentEvents: [],
+    /** The last change number seen from the server. */
+    cursor: 0,
+    lastSyncedAt: null,
+    /** Why the last sync did not finish, in plain words. Null when it did. */
+    problem: null,
+    /** True once the server has said this phone is not part of the house. What is on it stays. */
+    wasRemoved: false,
+  };
+}
+
+/** Reads what was saved by any build: a part that is missing is left at its start value. */
+export function restore(saved) {
+  const state = newState();
+  if (!saved || typeof saved !== 'object') return state;
+  for (const key of Object.keys(state)) {
+    if (saved[key] !== undefined && saved[key] !== null && typeof saved[key] === typeof state[key]) state[key] = saved[key];
+  }
+  if (saved.identity?.device && saved.identity?.secret && saved.identity?.house) state.identity = saved.identity;
+  if (typeof saved.lastSyncedAt === 'string') state.lastSyncedAt = saved.lastSyncedAt;
+  if (typeof saved.problem === 'string') state.problem = saved.problem;
+  return state;
+}
+
+export const isIn = (state) => Boolean(state.identity?.device && state.identity?.secret && state.identity?.house);
+
+/** The house as it stands on this phone. */
+export const houseOf = (state) => buildHouse(Object.values(state.rows), Object.values(state.events));
+
+/**
+ * The code as the server knows it, from what was scanned or typed: 64 hex digits, with the
+ * QR's mark, spaces and capitals dropped. Null when it is not a code at all, so nothing that
+ * is not one is ever sent anywhere.
+ */
+export function cleanInvite(text) {
+  let code = String(text ?? '').replace(/\s+/g, '');
+  if (code.toUpperCase().startsWith(JOIN_MARK)) code = code.slice(JOIN_MARK.length);
+  code = code.toLowerCase();
+  return /^[0-9a-f]{64}$/.test(code) ? code : null;
+}
+
+const rowKey = (row) => `${row.kind}/${sameId(row.id)}`;
+
+function takeIn(state, rows, events) {
+  for (const row of rows ?? []) {
+    if (!row?.kind || !row?.id) continue;
+    const held = state.rows[rowKey(row)];
+    // The newest edit wins. What the server hands back has already won there.
+    if (!held || Date.parse(row.updated_at) >= Date.parse(held.updated_at)) state.rows[rowKey(row)] = row;
+  }
+  for (const event of events ?? []) {
+    if (event?.id && !state.events[sameId(event.id)]) state.events[sameId(event.id)] = event;
+  }
+}
+
+/** Keeps what an action made, to be sent at the next sync. */
+export function keep(state, made) {
+  for (const row of made?.rows ?? []) {
+    state.rows[rowKey(row)] = row;
+    if (!state.unsentRows.includes(rowKey(row))) state.unsentRows.push(rowKey(row));
+  }
+  for (const event of made?.events ?? []) {
+    state.events[sameId(event.id)] = event;
+    state.unsentEvents.push(sameId(event.id));
+  }
+}
+
+function randomHex(bytes) {
+  const buffer = new Uint8Array(bytes);
+  globalThis.crypto.getRandomValues(buffer);
+  return [...buffer].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Joins the house a code is for, as a new phone with its own id and secret. The phone then
+ * holds that house and nothing else. Nothing kept here is touched until the server has let
+ * it in; if fetching the house then fails, the phone is in and the next sync fills it.
+ */
+export async function join(state, api, { invite, name }) {
+  const code = cleanInvite(invite);
+  if (!code) throw new CloudRefusal('inviteNotValid');
+  const device = globalThis.crypto.randomUUID();
+  const secret = randomHex(32);
+  const deviceName = String(name ?? '').trim() || 'A phone';
+  const house = await api.join(code, device, secret, deviceName);
+  Object.assign(state, newState(), {
+    identity: { house: house.house, houseName: house.houseName ?? 'Home', device, secret, name: deviceName },
+  });
+  return sync(state, api);
+}
+
+/** Sends what changed here and takes in what changed elsewhere. */
+export async function sync(state, api) {
+  if (!isIn(state)) throw new CloudRefusal('notAllowed');
+  const { device, secret } = state.identity;
+  const rows = state.unsentRows.map((key) => state.rows[key]).filter(Boolean);
+  const events = state.unsentEvents.map((id) => state.events[id]).filter(Boolean);
+  const chunk = (list) => Array.from({ length: Math.ceil(list.length / BATCH) }, (_, index) => list.slice(index * BATCH, (index + 1) * BATCH));
+  const rowBatches = chunk(rows);
+  const eventBatches = chunk(events);
+  let sentRows = 0, sentEvents = 0, received = 0;
+  try {
+    let cursor = state.cursor;
+    let more = true;
+    while (rowBatches.length > 0 || eventBatches.length > 0 || more) {
+      const someRows = rowBatches.shift() ?? [];
+      // Rows first: a stock change goes only once the last rows are on their way, so an item
+      // is always in the cloud before a change that speaks of it.
+      const someEvents = rowBatches.length === 0 ? (eventBatches.shift() ?? []) : [];
+      const reply = await api.sync(device, secret, cursor, someRows, someEvents);
+      // The server has these now. A stock change is kept once there, so a retry is harmless,
+      // but there is no need to send it again.
+      const goneRows = new Set(someRows.map(rowKey));
+      const goneEvents = new Set(someEvents.map((event) => sameId(event.id)));
+      state.unsentRows = state.unsentRows.filter((key) => !goneRows.has(key));
+      state.unsentEvents = state.unsentEvents.filter((id) => !goneEvents.has(id));
+      sentRows += someRows.length;
+      sentEvents += someEvents.length;
+      received += (reply.rows?.length ?? 0) + (reply.events?.length ?? 0);
+      takeIn(state, reply.rows, reply.events);
+      cursor = reply.seq;
+      state.cursor = cursor;
+      more = Boolean(reply.more);
+    }
+    state.lastSyncedAt = new Date().toISOString();
+    state.problem = null;
+    state.wasRemoved = false;
+    return { sentRows, sentEvents, received };
+  } catch (error) {
+    const refusal = error instanceof CloudRefusal ? error : new CloudRefusal('server');
+    state.problem = refusal.message;
+    // The server refusing this phone means it was removed from the house.
+    if (refusal.code === 'notAllowed') state.wasRemoved = true;
+    throw refusal;
+  }
+}
+
+/**
+ * Backroom's section of the Supabase project, called over HTTPS. Every call is one POST to a
+ * `backroom_…` function. The project's public key identifies the project and opens nothing
+ * by itself; the phone's own id and secret go in the body, never in the address or a header.
+ */
+export function cloudApi({ baseUrl, publicKey, fetch = globalThis.fetch }) {
+  async function call(name, body) {
+    let response;
+    try {
+      response = await fetch(`${baseUrl}/rest/v1/rpc/${name}`, {
+        method: 'POST',
+        headers: { apikey: publicKey, Authorization: `Bearer ${publicKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        // Nothing about this is cached or sent with cookies.
+        cache: 'no-store', credentials: 'omit',
+      });
+    } catch (error) {
+      throw new CloudRefusal(error?.name === 'TimeoutError' || error?.name === 'AbortError' ? 'timedOut' : 'offline');
+    }
+    let answer = null;
+    try { answer = await response.json(); } catch { answer = null; }
+    if (!response.ok) {
+      const code = {
+        'backroom: not allowed': 'notAllowed', 'backroom: invite not valid': 'inviteNotValid',
+        'backroom: too much': 'tooMuch', 'backroom: bad request': 'badRequest',
+      }[answer?.message] ?? 'server';
+      throw new CloudRefusal(code);
+    }
+    if (!answer || typeof answer !== 'object') throw new CloudRefusal('server');
+    return answer;
+  }
+  return {
+    async join(invite, device, secret, name) {
+      const reply = await call('backroom_join', { p_invite: invite, p_device: device, p_secret: secret, p_device_name: name });
+      if (!reply.house) throw new CloudRefusal('server');
+      return { house: reply.house, houseName: reply.house_name ?? 'Home' };
+    },
+    async sync(device, secret, since, rows, events) {
+      const reply = await call('backroom_sync', { p_device: device, p_secret: secret, p_since: since, p_records: rows, p_events: events });
+      if (typeof reply.seq !== 'number') throw new CloudRefusal('server');
+      return { seq: reply.seq, more: Boolean(reply.more), rows: reply.records ?? [], events: reply.events ?? [] };
+    },
+    async devicesOf(device, secret) {
+      const reply = await call('backroom_devices', { p_device: device, p_secret: secret });
+      return (reply.devices ?? []).map((each) => ({ id: each.id, name: each.name ?? 'A phone', isThisPhone: Boolean(each.is_me) }));
+    },
+    /** A picture's small copy (or its medium one) as a data address a page can show. Null when the cloud has none. */
+    async photo(device, secret, name, full = false) {
+      const reply = await call('backroom_photo_get', { p_device: device, p_secret: secret, p_name: name, p_full: full });
+      if (reply.missing || typeof reply.data !== 'string') return null;
+      return `data:image/jpeg;base64,${reply.data.replace(/\s+/g, '')}`;
+    },
+  };
+}
