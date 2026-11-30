@@ -72,6 +72,12 @@ const byDay = (left, right) => {
  * about yet ({ location, at, purpose }). They show at once; the row itself is written at the
  * next sync, from the newest copy of the place.
  */
+/** Shelf letters in the iPhone's order: A to Z, then AA, AB ... A longer name always comes after a shorter one. */
+const byLetter = (left, right) => {
+  const [one, other] = [String(left).toUpperCase(), String(right).toUpperCase()];
+  return one.length - other.length || (one < other ? -1 : one > other ? 1 : 0);
+};
+
 export function buildHouse(rows, events, scans = []) {
   // ---- rows: the newest edit of each, and nothing that has been deleted ----
   const newest = new Map();
@@ -90,11 +96,16 @@ export function buildHouse(rows, events, scans = []) {
     newest.set(key, { ...row, data });
   }
   const live = (kind) => [...newest.values()].filter((row) => row.kind === kind && !row.deleted);
-  const areaById = new Map(live('area').map((row) => [sameId(row.id), { id: sameId(row.id), name: row.data?.name ?? '' }]));
+  const areaById = new Map(live('area').map((row) => [sameId(row.id), { id: sameId(row.id), name: row.data?.name ?? '', row }]));
   const shelfById = new Map();
   for (const row of live('shelf')) {
     const area = areaById.get(sameId(row.data?.area));
-    if (area) shelfById.set(sameId(row.id), { id: sameId(row.id), area, letter: String(row.data?.letter ?? ''), nickname: row.data?.nickname ?? null });
+    if (area) {
+      shelfById.set(sameId(row.id), {
+        id: sameId(row.id), area, areaId: area.id, areaName: area.name,
+        letter: String(row.data?.letter ?? ''), nickname: row.data?.nickname ?? null, row,
+      });
+    }
   }
   const locationById = new Map();
   for (const row of live('location')) {
@@ -105,10 +116,12 @@ export function buildHouse(rows, events, scans = []) {
     locationById.set(sameId(row.id), {
       id: sameId(row.id),
       address: isLoose ? `${shelf.letter}${number}` : `${shelf.area.name} ${shelf.letter}${number}`,
-      areaName: shelf.area.name, shelfLetter: shelf.letter, number, isLoose,
+      areaName: shelf.area.name, areaId: shelf.area.id, shelfId: shelf.id, shelfLetter: shelf.letter, number, isLoose,
       purpose: row.data?.purpose ?? null,
       nickname: row.data?.nickname ?? null,
       firstScannedAt: row.data?.first_scanned_at ?? null,
+      labelPrintedAt: row.data?.label_printed_at ?? null,
+      needsReprint: row.data?.needs_reprint === true,
       parkedAt: row.data?.parked_at ? sameId(row.data.parked_at) : null,
       row,
     });
@@ -126,7 +139,7 @@ export function buildHouse(rows, events, scans = []) {
   }
   const placeOrder = (left, right) =>
     nameKey(left.areaName).localeCompare(nameKey(right.areaName))
-    || left.shelfLetter.localeCompare(right.shelfLetter) || left.number - right.number;
+    || byLetter(left.shelfLetter, right.shelfLetter) || left.number - right.number;
   const locations = [...locationById.values()].sort(placeOrder);
   const areas = [...areaById.values()].sort((left, right) => nameKey(left.name).localeCompare(nameKey(right.name)));
 
@@ -185,8 +198,106 @@ export function buildHouse(rows, events, scans = []) {
     return { quantity: batches.reduce((total, batch) => total + batch.quantity, 0), batches };
   };
 
+  const shelves = [...shelfById.values()].sort((left, right) =>
+    nameKey(left.areaName).localeCompare(nameKey(right.areaName)) || byLetter(left.letter, right.letter));
+
+  const byName = (left, right) => nameKey(left.name).localeCompare(nameKey(right.name));
+  const time = (text) => Date.parse(text) || 0;
+  /** An item as a scan is told about it. */
+  const known = (item) => ({ id: item.id, name: item.name, unit: item.unit, details: item.details });
+  /**
+   * What the iPhone's history calls one line, from the kind of change it was part of. A move is
+   * "out" where it left and "in" where it arrived; a shelf scan's line is a count put right,
+   * more of something that had none there, or something new.
+   */
+  const historyKind = (line) => {
+    switch (line.event) {
+      case 'add': return line.isFirst ? 'add' : 'addMore';
+      case 'take': return 'take';
+      case 'discard': return 'discard';
+      case 'move': return line.delta < 0 ? 'moveOut' : 'moveIn';
+      case 'undo': return 'undo';
+      case 'shelf': return line.isFirst ? 'add' : (line.was === 0 && line.delta > 0 ? 'addMore' : 'fixCount');
+      default: return 'fixCount';
+    }
+  };
+  /**
+   * The history, worked out from the stock events, oldest first: one line for each item at each
+   * place an action touched, with how its count there changed and what it then was. `only`
+   * keeps it to one item. A big action is several events; it is still one line for each place.
+   */
+  const historyLines = (only = null) => {
+    const items = new Map();
+    const actions = new Map();
+    const lines = [];
+    for (const event of ordered) {
+      const spotsTouched = [];
+      const net = new Map();
+      for (const change of event.lines ?? []) {
+        const delta = Number(change.delta);
+        const itemId = sameId(change.item);
+        if ((only && itemId !== only) || !Number.isInteger(delta) || delta === 0) continue;
+        const place = sameId(change.location);
+        const key = `${itemId}|${place}`;
+        if (!net.has(key)) { net.set(key, 0); spotsTouched.push([itemId, place, key]); }
+        net.set(key, net.get(key) + delta);
+      }
+      const group = sameId(event.group ?? event.id);
+      for (const [itemId, place, key] of spotsTouched) {
+        if (!items.has(itemId)) items.set(itemId, { sums: new Map(), first: group });
+        const state = items.get(itemId);
+        const before = state.sums.get(place) ?? 0;
+        state.sums.set(place, before + net.get(key));
+        // What was there before changes were kept, and a shortfall written off, are not things that happened.
+        if (event.kind === 'baseline' || event.kind === 'settle') continue;
+        const action = `${group}|${itemId}`;
+        if (!actions.has(action)) actions.set(action, new Map());
+        const touched = actions.get(action);
+        if (!touched.has(place)) {
+          const line = {
+            event: event.kind, at: event.at, device: event.device, group, itemId, place, touched,
+            delta: 0, countAfter: 0, was: Math.max(0, before), isFirst: group === state.first,
+          };
+          touched.set(place, line);
+          lines.push(line);
+        }
+        const line = touched.get(place);
+        line.delta += net.get(key);
+        line.countAfter = Math.max(0, state.sums.get(place));
+      }
+    }
+    return lines;
+  };
+  /**
+   * A line of history as a screen is handed it, named as the iPhone names its own (kind, date,
+   * itemName, unit, address, otherAddress, delta, countAfter), with the item and the places
+   * themselves beside the words. Null when there is nothing to say: the count did not change
+   * (a date did), or the item or the place is not in the house any more.
+   */
+  const shownLine = (line) => {
+    const item = itemById.get(line.itemId);
+    const location = locationById.get(line.place);
+    if (!item || !location || line.delta === 0) return null;
+    const other = locationById.get([...line.touched.keys()].find((place) => place !== line.place)) ?? null;
+    return {
+      kind: historyKind(line), event: line.event, at: line.at, date: line.at, device: line.device, group: line.group,
+      item, itemName: item.name, unit: item.unit, location, address: location.address,
+      other, otherAddress: other?.address ?? null, delta: line.delta, countAfter: line.countAfter,
+    };
+  };
+  /** Every item, the one used or edited most recently first. A take or an add counts as using it. */
+  const usedLastFirst = () => {
+    const lastUse = new Map();
+    for (const event of ordered) {
+      if (event.kind === 'baseline') continue;
+      for (const line of event.lines ?? []) lastUse.set(sameId(line.item), time(event.at));
+    }
+    const when = (item) => Math.max(time(item.row.updated_at), lastUse.get(item.id) ?? 0);
+    return [...itemById.values()].sort(byName).sort((left, right) => when(right) - when(left));
+  };
+
   const house = {
-    areas, locations,
+    areas, shelves, locations,
     items: [...itemById.values()].sort((left, right) => nameKey(left.name).localeCompare(nameKey(right.name))),
     events: ordered,
     location: (locationId) => locationById.get(sameId(locationId)) ?? null,
@@ -299,6 +410,157 @@ export function buildHouse(rows, events, scans = []) {
           lines.push({ kind: event.kind, at: event.at, device: event.device, group: sameId(event.group ?? event.id), item, location, delta: net.get(key) });
           if (lines.length >= limit) return lines;
         }
+      }
+      return lines;
+    },
+
+    // ---- one item's page ----
+
+    /**
+     * Everything that has happened to one item, newest first, as its page on the iPhone lists
+     * it: one line for each place an action touched, with the count there afterwards.
+     *
+     * `kind` is the iPhone's word for the line: add (the first there ever was of it), addMore,
+     * take, discard, moveOut, moveIn, fixCount or undo. `event` is the kind of the change it
+     * came from, `address` where, `otherAddress` the other end of a move, `delta` how the count
+     * changed, `countAfter` what it then was and `date` when. What was there before changes were
+     * kept, a shortfall written off and a changed date are not lines: none of them changed a
+     * count that showed.
+     */
+    historyOf(itemId, limit = 50) {
+      const wanted = sameId(itemId);
+      if (!itemById.has(wanted) || !(limit > 0)) return [];
+      const shown = [];
+      // Newest action first, and within one action the place touched last first (a move reads in, then out).
+      for (const line of historyLines(wanted).reverse()) {
+        const entry = shownLine(line);
+        if (entry) shown.push(entry);
+        if (shown.length >= limit) break;
+      }
+      return shown;
+    },
+    /** Where an item was last added, taken or moved: says where something with none left used to be. */
+    lastAddress: (itemId) => house.historyOf(itemId, 1)[0]?.address ?? null,
+    /**
+     * What has been added at a location since a moment (an ISO time, or milliseconds), newest
+     * first, as lines of history. This is the running list while several things are put on one
+     * location after one scan.
+     */
+    addedAt(locationId, since) {
+      const place = sameId(locationId);
+      const from = typeof since === 'number' ? since : time(since);
+      return historyLines().reverse()
+        .filter((line) => line.place === place && time(line.at) >= from)
+        .map(shownLine)
+        .filter((entry) => entry && (entry.kind === 'add' || entry.kind === 'addMore'));
+    },
+    /** Other things of the same category that there are some of, by name: "More in ..." on an item's page. */
+    othersLike(itemId, limit = 6) {
+      const item = itemById.get(sameId(itemId));
+      if (!item || !(limit > 0)) return [];
+      return house.items
+        .filter((other) => other.id !== item.id && other.category === item.category && house.total(other.id) > 0)
+        .slice(0, limit);
+    },
+    /**
+     * The counted item a name is already in the house as: capitals and spacing do not matter.
+     * The oldest, when two share the name. A whole bin's entry is never the answer: counted
+     * things are never "more of" it.
+     */
+    itemNamed(name) {
+      const key = nameKey(name);
+      if (!key) return null;
+      const made = (item) => time(item.row.data?.created_at) || time(item.row.updated_at);
+      return [...itemById.values()]
+        .filter((item) => !item.isWholeBin && nameKey(item.name) === key)
+        .sort((left, right) => made(left) - made(right))[0] ?? null;
+    },
+
+    // ---- a whole bin ----
+
+    /** The entries for a whole bin ("Mugs", "Hockey gear") that are at a location, by name. */
+    wholeBinsAt: (locationId) => house.stockAt(locationId).map((line) => line.item).filter((item) => item.isWholeBin),
+    /**
+     * The whole-bin entries already at a location that one about to be recorded as `name` might
+     * be the same bin as. Empty when one there already has that name (it is simply brought up
+     * to date) or when there are none.
+     */
+    wholeBinsToAskAbout(locationId, name) {
+      const here = house.wholeBinsAt(locationId);
+      return here.some((item) => nameKey(item.name) === nameKey(name)) ? [] : here;
+    },
+
+    // ---- a shelf scan ----
+
+    /**
+     * What a shelf scan of a location is told: the counted things the house says are there, by
+     * name, with how many; and every other item, most recently used first. Whole-bin entries
+     * are in neither list: they are described, not counted.
+     */
+    shelfKnown(locationId) {
+      const lines = house.stockAt(locationId).filter((line) => !line.item.isWholeBin);
+      const here = new Set(lines.map((line) => line.item.id));
+      return {
+        here: lines.map((line) => ({ item: known(line.item), count: line.quantity })),
+        elsewhere: usedLastFirst().filter((item) => !here.has(item.id) && !item.isWholeBin).map(known),
+      };
+    },
+    /**
+     * The list a shelf scan puts in front of the person: what the photo showed against what
+     * the house has at the location. Looking only.
+     *
+     * `scan.sightings` are { match, name, unit, category, details, count, isRough, box }.
+     * In the order seen: things already here (kind "counted", with how many there `was`),
+     * things the house knows that had none here ("arrived") and things that are new ("new",
+     * with the `draft` it would be made from). Then, by name, what is here that the photo did
+     * not show ("notSeen"). Whole-bin entries are left out of all of it. `wantsPicture` is true
+     * when the shelf photo should give the thing its picture: it was seen, the scan said
+     * where, and it has none yet.
+     */
+    shelfLines(locationId, scan) {
+      if (!locationById.has(sameId(locationId))) return [];
+      const here = house.stockAt(locationId).filter((line) => !line.item.isWholeBin);
+      const wasHere = new Map(here.map((line) => [line.item.id, line.quantity]));
+      // Two sightings of one item (matched once, named once) are one line.
+      const seen = [];
+      for (const sighting of scan?.sightings ?? []) {
+        if (!(sighting.count >= 1)) continue;
+        const matched = sighting.match ? itemById.get(sameId(sighting.match)) : null;
+        const item = matched && !matched.isWholeBin ? matched : house.itemNamed(sighting.name);
+        const same = seen.find((other) => (item
+          ? other.item?.id === item.id
+          : !other.item && nameKey(other.sighting.name) === nameKey(sighting.name)));
+        if (same) {
+          same.sighting.count = Math.min(same.sighting.count + sighting.count, MAX_QUANTITY);
+          same.sighting.isRough = same.sighting.isRough || Boolean(sighting.isRough);
+          // Its picture comes from the first place it could be seen.
+          same.sighting.box = same.sighting.box ?? sighting.box ?? null;
+        } else {
+          seen.push({ item: item ?? null, sighting: { ...sighting, isRough: Boolean(sighting.isRough), box: sighting.box ?? null } });
+        }
+      }
+      const lines = seen.map(({ item, sighting }) => {
+        if (!item) {
+          const unit = sighting.unit ?? 'each';
+          const draft = { name: sighting.name, unit, category: sighting.category ?? 'Other', details: sighting.details ?? '' };
+          return {
+            id: globalThis.crypto.randomUUID(), kind: 'new', was: 0, item: null, draft, name: sighting.name, unit,
+            seen: sighting.count, isRough: sighting.isRough, box: sighting.box, wantsPicture: Boolean(sighting.box),
+          };
+        }
+        const was = wasHere.get(item.id) ?? 0;
+        return {
+          id: item.id, kind: was > 0 ? 'counted' : 'arrived', was, item, draft: null, name: item.name, unit: item.unit,
+          seen: sighting.count, isRough: sighting.isRough, box: sighting.box, wantsPicture: Boolean(sighting.box) && !item.photo,
+        };
+      });
+      const seenIds = new Set(seen.map((each) => each.item?.id).filter(Boolean));
+      for (const line of here) {
+        if (seenIds.has(line.item.id)) continue;
+        lines.push({
+          id: line.item.id, kind: 'notSeen', was: line.quantity, item: line.item, draft: null, name: line.item.name,
+          unit: line.item.unit, seen: 0, isRough: false, box: null, wantsPicture: false,
+        });
       }
       return lines;
     },

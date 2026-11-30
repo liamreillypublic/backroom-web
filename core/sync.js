@@ -141,24 +141,35 @@ export function drop(state, made) {
 }
 
 /**
- * The rows for the first scans waiting to go up, written from the newest copy of each place.
- * A place that has since been scanned elsewhere, or is gone, needs nothing.
+ * The rows for the first scans waiting to go up, one for each place, written from the newest
+ * copy of that place: [{ key, scans, from, row }]. `from` is the copy it was written from, and
+ * `row` is null when the place needs nothing (it has since been scanned elsewhere, or is gone).
  */
-function scanRows(state, now) {
-  const rows = [];
-  for (const scan of state.scans) {
-    const held = state.rows[`location/${sameId(scan.location)}`];
-    if (!held || held.deleted) continue;
+function scanRows(state, now, scans) {
+  const byPlace = new Map();
+  for (const scan of scans) {
+    const key = `location/${sameId(scan.location)}`;
+    if (!byPlace.has(key)) byPlace.set(key, []);
+    byPlace.get(key).push(scan);
+  }
+  const made = [];
+  for (const [key, noted] of byPlace) {
+    const held = state.rows[key];
+    if (!held || held.deleted) { made.push({ key, scans: noted, from: held ?? null, row: null }); continue; }
     const data = { ...held.data };
     let changed = false;
-    if (!data.first_scanned_at) { data.first_scanned_at = scan.at; changed = true; }
-    if (!data.purpose && scan.purpose) { data.purpose = scan.purpose; changed = true; }
-    if (!changed) continue;
-    // Stamped later than the copy it was written from, so it is the newest edit of the place.
-    const at = Math.max(now, Date.parse(held.updated_at) + 1);
-    rows.push({ kind: 'location', id: held.id, data, updated_at: new Date(at).toISOString(), deleted: false });
+    for (const scan of noted) {
+      if (!data.first_scanned_at) { data.first_scanned_at = scan.at; changed = true; }
+      if (!data.purpose && scan.purpose) { data.purpose = scan.purpose; changed = true; }
+    }
+    if (!changed) { made.push({ key, scans: noted, from: held, row: null }); continue; }
+    // At least two thousandths later than the copy it was made from, so it is the newest edit
+    // of the place: the iPhone compares edit times rounded to the thousandth, and one
+    // thousandth can round to a tie, which it would ignore.
+    const at = Math.max(now, Date.parse(held.updated_at) + 2);
+    made.push({ key, scans: noted, from: held, row: { kind: 'location', id: held.id, data, updated_at: new Date(at).toISOString(), deleted: false } });
   }
-  return rows;
+  return made;
 }
 
 function randomHex(bytes) {
@@ -205,8 +216,9 @@ export async function sync(state, api) {
       const someEvents = rowBatches.length === 0 ? (eventBatches.shift() ?? []) : [];
       const reply = await api.sync(device, secret, cursor, someRows, someEvents);
       // The server has these now. A stock change is kept once there, so a retry is harmless,
-      // but there is no need to send it again.
-      const goneRows = new Set(someRows.map(rowKey));
+      // but there is no need to send it again. A row that was changed again here while this
+      // call was in the air is not the one the server has: it stays waiting to go up.
+      const goneRows = new Set(someRows.filter((row) => state.rows[rowKey(row)] === row).map(rowKey));
       const goneEvents = new Set(someEvents.map((event) => sameId(event.id)));
       state.unsentRows = state.unsentRows.filter((key) => !goneRows.has(key));
       state.unsentEvents = state.unsentEvents.filter((id) => !goneEvents.has(id));
@@ -221,16 +233,26 @@ export async function sync(state, api) {
     // First scans of labels go last: by now this phone has the newest copy of every place,
     // so the row it writes keeps whatever the iPhone changed about the place meanwhile.
     if (state.scans.length > 0) {
-      const rows = scanRows(state, Date.now());
-      if (rows.length > 0) {
-        const reply = await api.sync(device, secret, state.cursor, rows, []);
-        for (const row of rows) state.rows[rowKey(row)] = row;
+      // Only the scans noted so far: one noted while this call is in the air waits for the next sync.
+      const made = scanRows(state, Date.now(), [...state.scans]);
+      const rows = made.map((each) => each.row).filter(Boolean);
+      let reply = null;
+      if (rows.length > 0) reply = await api.sync(device, secret, state.cursor, rows, []);
+      const written = new Set();
+      for (const each of made) {
+        // A place edited here while its scan was in the air keeps that edit: the scan is
+        // written again, on top of it, at the next sync.
+        if (each.row && state.rows[each.key] !== each.from) continue;
+        if (each.row) state.rows[each.key] = each.row;
+        for (const scan of each.scans) written.add(scan);
+      }
+      if (reply) {
         takeIn(state, reply.rows, reply.events);
         state.cursor = reply.seq;
         sentRows += rows.length;
         received += (reply.rows?.length ?? 0) + (reply.events?.length ?? 0);
       }
-      state.scans = [];
+      state.scans = state.scans.filter((scan) => !written.has(scan));
     }
     state.lastSyncedAt = new Date().toISOString();
     state.problem = null;
@@ -290,6 +312,20 @@ export function cloudApi({ baseUrl, publicKey, fetch = globalThis.fetch }) {
     async devicesOf(device, secret) {
       const reply = await call('backroom_devices', { p_device: device, p_secret: secret });
       return (reply.devices ?? []).map((each) => ({ id: each.id, name: each.name ?? 'A phone', isThisPhone: Boolean(each.is_me) }));
+    },
+    /** A one-time code for another phone to join this phone's house with. It works once, for ten minutes. */
+    async invite(device, secret) {
+      const reply = await call('backroom_make_invite', { p_device: String(device).toLowerCase(), p_secret: secret });
+      if (typeof reply.invite !== 'string' || !reply.invite) throw new CloudRefusal('server');
+      return { code: reply.invite, expiresAt: typeof reply.expires_at === 'string' ? reply.expires_at : null };
+    },
+    /** Takes a phone out of the house. It is refused from then on, and is told so at its next sync. */
+    async removeDevice(device, secret, target) {
+      await call('backroom_remove_device', { p_device: String(device).toLowerCase(), p_secret: secret, p_target: String(target).toLowerCase() });
+    },
+    /** Sends a picture: its name, a small copy for lists and the picture, each as base64 text. */
+    async putPhoto(device, secret, name, thumb, image) {
+      await call('backroom_photo_put', { p_device: String(device).toLowerCase(), p_secret: secret, p_name: name, p_thumb: thumb, p_image: image });
     },
     /** A picture's small copy (or its medium one) as a data address a page can show. Null when the cloud has none. */
     async photo(device, secret, name, full = false) {

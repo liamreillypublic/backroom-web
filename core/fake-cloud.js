@@ -13,6 +13,7 @@ export class FakeCloud {
   houses = new Map();      // house id -> { name, rows: Map, events: Map }
   devices = new Map();     // device id -> { house, secret, name, removed }
   invites = new Map();     // code -> house id
+  photos = new Map();      // house id / picture name -> { thumb, image }
   seq = 0;
   calls = 0;
   eventsReceived = 0;
@@ -65,6 +66,35 @@ export class FakeCloud {
   }
 
   remove(target) { this.devices.get(target).removed = true; }
+
+  // ---- what the page itself calls, shaped like the real cloud's answers ----
+
+  async invite(device, secret) {
+    if (this.offline) throw new CloudRefusal('offline');
+    return { code: this.makeInvite(device, secret), expiresAt: new Date(Date.now() + 600_000).toISOString() };
+  }
+
+  async removeDevice(device, secret, target) {
+    if (this.offline) throw new CloudRefusal('offline');
+    const known = this.#member(device, secret);
+    const other = this.devices.get(String(target).toLowerCase());
+    // As the real one: a phone that is not in this house (or is already out) is simply not matched.
+    if (!other || other.house !== known.house || other.removed) throw new CloudRefusal('notAllowed');
+    other.removed = true;
+  }
+
+  async putPhoto(device, secret, name, thumb, image) {
+    if (this.offline) throw new CloudRefusal('offline');
+    const known = this.#member(device, secret);
+    this.photos.set(`${known.house}/${String(name).toLowerCase()}`, { thumb, image });
+  }
+
+  async photo(device, secret, name, full = false) {
+    if (this.offline) throw new CloudRefusal('offline');
+    const known = this.#member(device, secret);
+    const kept = this.photos.get(`${known.house}/${String(name).toLowerCase()}`);
+    return kept ? `data:image/jpeg;base64,${full ? kept.image : kept.thumb}` : null;
+  }
 
   async sync(device, secret, since, rows, events) {
     if (this.offline) throw new CloudRefusal('offline');

@@ -50,3 +50,47 @@ export function demoCloud() {
   cloud.invites.set(DEMO_CODE, house);
   return cloud;
 }
+
+/**
+ * A stand-in for Claude in the demo house: made-up answers, shaped exactly like the real
+ * ones, after a short wait. No photo leaves the page and no key is needed.
+ */
+export function demoAI() {
+  let scans = 0;
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const draft = (more) => ({
+    name: '', unit: 'each', category: 'Other', details: '', expiresOn: null, expiryIsEstimate: false, unsure: [], note: '', sameAs: null, ...more,
+  });
+  return async (kind, input) => {
+    await wait(700);
+    if (kind === 'testKey') return { usage: null };
+    if (kind === 'scanShelf') {
+      const beans = input.here.find((known) => known.item.name === 'Canned beans');
+      const jars = input.here.find((known) => known.item.name === 'Mason jars, quart');
+      return {
+        usage: null,
+        scan: {
+          note: 'Demo scan: these answers are made up.', somethingHidden: false, mayHaveMissedThings: false,
+          sightings: [
+            beans && { match: beans.item.id, name: 'Canned beans', unit: 'cans', category: 'Food & pantry', details: '', count: 9, isRough: false, box: { left: 0.1, right: 0.32, top: 0.37, bottom: 0.71 } },
+            jars && { match: jars.item.id, name: 'Mason jars, quart', unit: 'jars', category: 'Kitchen', details: '', count: jars.count, isRough: false, box: { left: 0.39, right: 0.59, top: 0.31, bottom: 0.71 } },
+            { match: null, name: 'Olive oil', unit: 'bottles', category: 'Food & pantry', details: 'Extra virgin, 1 litre', count: 2, isRough: true, box: { left: 0.68, right: 0.89, top: 0.44, bottom: 0.71 } },
+          ].filter(Boolean),
+        },
+      };
+    }
+    if (input.kind === 'wholeBin') {
+      return { usage: null, draft: draft({ name: 'Camping gear', unit: 'set', category: 'Sports & camping', details: 'Tent, 2 sleeping bags, stove' }) };
+    }
+    // Every other scan "sees" something the house already has, so both paths can be tried.
+    scans += 1;
+    const known = input.known.find((item) => item.name === 'Canned beans');
+    if (scans % 2 === 0 && known) {
+      return { usage: null, draft: draft({ name: 'Canned beans', unit: 'cans', category: 'Food & pantry', details: "Bush's, 16 oz", sameAs: known.id }) };
+    }
+    return {
+      usage: null,
+      draft: draft({ name: 'Paper towels', unit: 'rolls', category: 'Cleaning', details: 'Bounty, 6 pack', unsure: ['details'], note: 'Demo scan: this answer is made up.' }),
+    };
+  };
+}

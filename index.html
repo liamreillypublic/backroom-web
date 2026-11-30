@@ -3,7 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob: mediastream:; connect-src 'self' https://gpuxrnltqoizxkpeuapb.supabase.co; base-uri 'none'; form-action 'none'">
+<!-- What this page may do, and nothing more: run only its own scripts and styles, show only its
+     own pictures, and talk only to Backroom's cloud, to Anthropic (a scan with the person's own
+     Claude key) and to Open Food Facts (a barcode number, when lookups are on). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob: mediastream:; connect-src 'self' https://gpuxrnltqoizxkpeuapb.supabase.co https://api.anthropic.com https://world.openfoodfacts.org; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<!-- No service this page calls is told the page's address. -->
+<meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#f26a00">
 <meta name="robots" content="noindex">
 <title>Backroom</title>

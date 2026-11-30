@@ -1,22 +1,28 @@
 // Keeps the app's own files on the phone so it opens with no signal. The house itself is kept
 // by the page (see store.js); nothing that goes to or from the cloud passes through here.
-const VERSION = 'backroom-web-2';
-const FILES = [
-  './', 'index.html', 'app.css', 'app.js', 'config.js', 'store.js', 'manifest.webmanifest',
-  'icon-192.png', 'icon-512.png', 'core/house.js', 'core/actions.js', 'core/sync.js',
-];
+//
+// Which files: the one list in files.txt, the same list the publishing script copies from.
+const VERSION = 'backroom-web-3';
+
+async function fileList() {
+  const reply = await fetch('files.txt', { cache: 'no-cache' });
+  if (!reply.ok) throw new Error('The list of files could not be fetched.');
+  return (await reply.text()).split('\n').map((line) => line.trim()).filter(Boolean);
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(VERSION)
-      .then((cache) => cache.addAll(FILES.map((file) => new Request(file, { cache: 'no-cache' }))))
+      // Asked for afresh, never from the browser's own store of older copies.
+      .then(async (cache) => cache.addAll(['./', 'files.txt', ...(await fileList())].map((file) => new Request(file, { cache: 'no-cache' }))))
       .then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((names) => Promise.all(names.filter((name) => name !== VERSION).map((name) => caches.delete(name))))
+      // Only Backroom's own older copies. Anything else kept under this address belongs to another page.
+      .then((names) => Promise.all(names.filter((name) => name.startsWith('backroom-web-') && name !== VERSION).map((name) => caches.delete(name))))
       .then(() => self.clients.claim()));
 });
 
