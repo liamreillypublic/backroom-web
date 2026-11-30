@@ -17,6 +17,8 @@ export class FakeCloud {
   calls = 0;
   eventsReceived = 0;
   offline = false;
+  /** Lets one phone in, then loses the signal: the next call fails. */
+  offlineAfterJoin = false;
   loseNextReply = false;
   log = [];                // what each sync call carried, for tests about order and size
 
@@ -47,6 +49,10 @@ export class FakeCloud {
     this.invites.delete(invite);
     if (!house || this.devices.has(device) || !/^[0-9a-f]{64}$/.test(secret)) throw new CloudRefusal('inviteNotValid');
     this.devices.set(device, { house, secret, name, removed: false });
+    if (this.offlineAfterJoin) {
+      this.offlineAfterJoin = false;
+      this.offline = true;
+    }
     return { house, houseName: this.houses.get(house).name };
   }
 

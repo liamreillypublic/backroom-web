@@ -67,14 +67,27 @@ const byDay = (left, right) => {
 /**
  * Builds the house from rows and stock events. The newest edit of a row wins, an event
  * counts once however often it is given, and neither list has to be in any order.
+ *
+ * `scans` are first scans of labels made on this phone that the cloud has not been told
+ * about yet ({ location, at, purpose }). They show at once; the row itself is written at the
+ * next sync, from the newest copy of the place.
  */
-export function buildHouse(rows, events) {
+export function buildHouse(rows, events, scans = []) {
   // ---- rows: the newest edit of each, and nothing that has been deleted ----
   const newest = new Map();
   for (const row of rows ?? []) {
     const key = `${row.kind}/${sameId(row.id)}`;
     const held = newest.get(key);
     if (!held || Date.parse(row.updated_at) > Date.parse(held.updated_at)) newest.set(key, row);
+  }
+  for (const scan of scans ?? []) {
+    const key = `location/${sameId(scan.location)}`;
+    const row = newest.get(key);
+    if (!row || row.deleted) continue;
+    const data = { ...row.data };
+    if (!data.first_scanned_at) data.first_scanned_at = scan.at;
+    if (!data.purpose && scan.purpose) data.purpose = scan.purpose;
+    newest.set(key, { ...row, data });
   }
   const live = (kind) => [...newest.values()].filter((row) => row.kind === kind && !row.deleted);
   const areaById = new Map(live('area').map((row) => [sameId(row.id), { id: sameId(row.id), name: row.data?.name ?? '' }]));
@@ -106,7 +119,8 @@ export function buildHouse(rows, events) {
       id: sameId(row.id),
       name: row.data?.name ?? '', unit: row.data?.unit ?? 'each', category: row.data?.category ?? 'Other',
       details: row.data?.details ?? '', barcode: row.data?.barcode ?? null, photo: row.data?.photo ?? null,
-      isWholeBin: String(row.data?.unit ?? '').trim().toLowerCase() === WHOLE_BIN_UNIT,
+      // Exactly "set", as the iPhone marks one. "Set" or "sets" is a counted thing, there and here.
+      isWholeBin: row.data?.unit === WHOLE_BIN_UNIT,
       row,
     });
   }
@@ -240,6 +254,30 @@ export function buildHouse(rows, events) {
       return house.items
         .filter((item) => [item.name, item.details, item.category, item.barcode].some((text) => nameKey(text).includes(wanted)))
         .map((item) => ({ item, places: house.places(item.id) }));
+    },
+
+    /**
+     * Dated batches that have gone off, or will within `days` days of `today` ("YYYY-MM-DD"),
+     * soonest first, each with where it is. The day something expires is its last good day.
+     * A whole bin is described, not counted, so it has no date to go off.
+     */
+    expiring(today, days = 7) {
+      const [year, month, date] = String(today).split('-').map(Number);
+      const until = new Date(Date.UTC(year, month - 1, date + days)).toISOString().slice(0, 10);
+      const lines = [];
+      for (const spot of spots.values()) {
+        const item = itemById.get(spot.item);
+        const location = locationById.get(spot.location);
+        if (!item || !location || item.isWholeBin) continue;
+        for (const batch of lineFor(spot).batches) {
+          if (batch.expiresOn && batch.expiresOn <= until) {
+            lines.push({ item, location, expiresOn: batch.expiresOn, quantity: batch.quantity, expired: batch.expiresOn < today });
+          }
+        }
+      }
+      return lines.sort((left, right) =>
+        byDay(left.expiresOn, right.expiresOn) || placeOrder(left.location, right.location)
+        || nameKey(left.item.name).localeCompare(nameKey(right.item.name)));
     },
 
     /** The newest stock changes: one line for each item at each place a change touched. */

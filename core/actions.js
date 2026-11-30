@@ -132,8 +132,9 @@ export function addNew(house, { name, unit, category, details, barcode, location
   const known = house.items.find((item) => !item.isWholeBin && nameKey(item.name) === nameKey(cleanName));
   if (known) return addMore(house, { item: known.id, location: location.id, quantity: amount, expiresOn: date, device, now });
 
-  // "set" marks a whole-bin entry, which is never counted. A counted thing must not be made as one.
-  let counted = tidy(unit).toLowerCase().split(' ')[0] || 'each';
+  // Kept as typed, as the iPhone's form keeps it. Exactly "set" marks a whole-bin entry, which
+  // is never counted, so a counted thing must not be made with it.
+  let counted = tidy(unit) || 'each';
   if (counted === WHOLE_BIN_UNIT) counted = 'sets';
   const data = { name: cleanName, unit: counted, category: tidy(category) || 'Other', details: tidy(details), created_at: stamp(now) };
   const code = String(barcode ?? '').replace(/\s+/g, '');
@@ -227,15 +228,20 @@ export function undo(house, { action, device, now }) {
   return { rows: [], events: eventsFor('undo', steps, { device, now, undoes: sameId(action.group) }) };
 }
 
-// ---- rows ----
+// ---- first scans ----
 
-/** Notes the first time a label is scanned, and what kind of place it is when it had none. */
+/**
+ * Notes the first time a label is scanned, and what kind of place it is when it had none.
+ *
+ * What comes back is a note of what happened ({ location, at, purpose }), not the place's
+ * row. The row is written at the next sync, from the newest copy of the place, so a label
+ * printed or a nickname given on the iPhone meanwhile is never undone by a scan made here.
+ */
 export function firstScan(house, { location: locationId, purpose, now }) {
   const { location } = spot(house, null, locationId);
-  const data = { ...location.row.data };
-  if (location.firstScannedAt && (location.purpose || !purpose)) return { rows: [], events: [] };
-  if (!location.firstScannedAt) data.first_scanned_at = stamp(now);
-  if (!location.purpose && purpose) data.purpose = purpose;
-  // The whole row goes, as the iPhone sends it: the newest edit of a row replaces it.
-  return { rows: [{ kind: 'location', id: location.id, data, updated_at: stamp(now), deleted: false }], events: [] };
+  const wantsPurpose = !location.purpose && Boolean(purpose);
+  if (location.firstScannedAt && !wantsPurpose) return { rows: [], events: [], scans: [] };
+  const scan = { location: location.id, at: stamp(now) };
+  if (wantsPurpose) scan.purpose = purpose;
+  return { rows: [], events: [], scans: [scan] };
 }

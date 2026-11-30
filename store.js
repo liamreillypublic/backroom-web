@@ -1,34 +1,53 @@
 // What the web app keeps on the phone: one small database with a few named things in it
-// (the house as last synced, this phone's place in it, small copies of item pictures).
-// If the browser will not give it a database (some private windows), it keeps things in
-// memory for the visit and says nothing was saved.
+// (the house as last synced and this phone's place in it; small copies of item pictures).
+//
+// Saving the house has to be trusted: a change is only ever sent to the cloud after it is
+// safely kept here, because the cloud never hands a phone its own changes back. So a save
+// that fails says so (it rejects), and the screens stop taking changes.
+//
+// Only when the browser will not open a database at all, before anything was ever read from
+// one (some private windows), is everything kept in memory for the visit, and the app says so.
 
 const NAME = 'backroom';
 let memory = null;
+let opened = false;
 
 function open() {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(NAME, 1);
+    let request;
+    try {
+      request = indexedDB.open(NAME, 1);
+    } catch (error) {
+      reject(error);
+      return;
+    }
     request.onupgradeneeded = () => request.result.createObjectStore('kept');
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
+    request.onblocked = () => reject(new Error('blocked'));
   });
 }
 
 async function run(mode, work) {
   if (memory) return work(null);
+  let database;
   try {
-    const database = await open();
-    return await new Promise((resolve, reject) => {
-      const transaction = database.transaction('kept', mode);
-      const request = work(transaction.objectStore('kept'));
-      transaction.oncomplete = () => { database.close(); resolve(request?.result); };
-      transaction.onerror = () => { database.close(); reject(transaction.error); };
-    });
-  } catch {
+    database = await open();
+    opened = true;
+  } catch (error) {
+    // Never opened in this visit: nothing was read from it, so nothing can be lost by doing without.
+    if (opened) throw error;
     memory = new Map();
     return work(null);
   }
+  return new Promise((resolve, reject) => {
+    const transaction = database.transaction('kept', mode);
+    const request = work(transaction.objectStore('kept'));
+    const fail = () => { database.close(); reject(transaction.error ?? new Error('not saved')); };
+    transaction.oncomplete = () => { database.close(); resolve(request?.result); };
+    transaction.onerror = fail;
+    transaction.onabort = fail;
+  });
 }
 
 /** True when things are being kept only for this visit. */

@@ -30,6 +30,8 @@ export class CloudRefusal extends Error {
 
 /** Rows or stock changes in one call. The last rows and the first changes share a call, and the server takes at most 500. */
 const BATCH = 240;
+/** How long one call to the cloud gets, as on the iPhone. */
+const TIMEOUT = 20_000;
 const JOIN_MARK = 'BRJOIN1:';
 
 /** What is kept on the phone. Everything here can be written out as JSON and read back. */
@@ -44,6 +46,8 @@ export function newState() {
     /** Rows and events made here that the cloud has not got yet. */
     unsentRows: [],
     unsentEvents: [],
+    /** First scans of labels made here that the cloud has not been told about: { location, at, purpose }. */
+    scans: [],
     /** The last change number seen from the server. */
     cursor: 0,
     lastSyncedAt: null,
@@ -59,7 +63,8 @@ export function restore(saved) {
   const state = newState();
   if (!saved || typeof saved !== 'object') return state;
   for (const key of Object.keys(state)) {
-    if (saved[key] !== undefined && saved[key] !== null && typeof saved[key] === typeof state[key]) state[key] = saved[key];
+    const fits = Array.isArray(state[key]) ? Array.isArray(saved[key]) : typeof saved[key] === typeof state[key] && !Array.isArray(saved[key]);
+    if (saved[key] !== undefined && saved[key] !== null && fits) state[key] = saved[key];
   }
   if (saved.identity?.device && saved.identity?.secret && saved.identity?.house) state.identity = saved.identity;
   if (typeof saved.lastSyncedAt === 'string') state.lastSyncedAt = saved.lastSyncedAt;
@@ -70,7 +75,7 @@ export function restore(saved) {
 export const isIn = (state) => Boolean(state.identity?.device && state.identity?.secret && state.identity?.house);
 
 /** The house as it stands on this phone. */
-export const houseOf = (state) => buildHouse(Object.values(state.rows), Object.values(state.events));
+export const houseOf = (state) => buildHouse(Object.values(state.rows), Object.values(state.events), state.scans);
 
 /**
  * The code as the server knows it, from what was scanned or typed: 64 hex digits, with the
@@ -87,11 +92,15 @@ export function cleanInvite(text) {
 const rowKey = (row) => `${row.kind}/${sameId(row.id)}`;
 
 function takeIn(state, rows, events) {
+  const waiting = new Set(state.unsentRows);
   for (const row of rows ?? []) {
     if (!row?.kind || !row?.id) continue;
     const held = state.rows[rowKey(row)];
-    // The newest edit wins. What the server hands back has already won there.
-    if (!held || Date.parse(row.updated_at) >= Date.parse(held.updated_at)) state.rows[rowKey(row)] = row;
+    // The server has the last word: what it hands back has already won there. The one
+    // exception is a row made here that is still waiting to go up, which only a newer one beats.
+    if (!held || !waiting.has(rowKey(row)) || Date.parse(row.updated_at) >= Date.parse(held.updated_at)) {
+      state.rows[rowKey(row)] = row;
+    }
   }
   for (const event of events ?? []) {
     if (event?.id && !state.events[sameId(event.id)]) state.events[sameId(event.id)] = event;
@@ -108,6 +117,48 @@ export function keep(state, made) {
     state.events[sameId(event.id)] = event;
     state.unsentEvents.push(sameId(event.id));
   }
+  for (const scan of made?.scans ?? []) state.scans.push(scan);
+}
+
+/**
+ * Takes back off the phone what an action made, when it could not be saved there. A change
+ * that is not safely kept on the phone must never be sent: the server does not hand a phone
+ * its own changes back, so the phone would forget it had made it.
+ */
+export function drop(state, made) {
+  for (const row of made?.rows ?? []) {
+    delete state.rows[rowKey(row)];
+    state.unsentRows = state.unsentRows.filter((key) => key !== rowKey(row));
+  }
+  for (const event of made?.events ?? []) {
+    delete state.events[sameId(event.id)];
+    state.unsentEvents = state.unsentEvents.filter((id) => id !== sameId(event.id));
+  }
+  for (const scan of made?.scans ?? []) {
+    const index = state.scans.indexOf(scan);
+    if (index >= 0) state.scans.splice(index, 1);
+  }
+}
+
+/**
+ * The rows for the first scans waiting to go up, written from the newest copy of each place.
+ * A place that has since been scanned elsewhere, or is gone, needs nothing.
+ */
+function scanRows(state, now) {
+  const rows = [];
+  for (const scan of state.scans) {
+    const held = state.rows[`location/${sameId(scan.location)}`];
+    if (!held || held.deleted) continue;
+    const data = { ...held.data };
+    let changed = false;
+    if (!data.first_scanned_at) { data.first_scanned_at = scan.at; changed = true; }
+    if (!data.purpose && scan.purpose) { data.purpose = scan.purpose; changed = true; }
+    if (!changed) continue;
+    // Stamped later than the copy it was written from, so it is the newest edit of the place.
+    const at = Math.max(now, Date.parse(held.updated_at) + 1);
+    rows.push({ kind: 'location', id: held.id, data, updated_at: new Date(at).toISOString(), deleted: false });
+  }
+  return rows;
 }
 
 function randomHex(bytes) {
@@ -167,6 +218,20 @@ export async function sync(state, api) {
       state.cursor = cursor;
       more = Boolean(reply.more);
     }
+    // First scans of labels go last: by now this phone has the newest copy of every place,
+    // so the row it writes keeps whatever the iPhone changed about the place meanwhile.
+    if (state.scans.length > 0) {
+      const rows = scanRows(state, Date.now());
+      if (rows.length > 0) {
+        const reply = await api.sync(device, secret, state.cursor, rows, []);
+        for (const row of rows) state.rows[rowKey(row)] = row;
+        takeIn(state, reply.rows, reply.events);
+        state.cursor = reply.seq;
+        sentRows += rows.length;
+        received += (reply.rows?.length ?? 0) + (reply.events?.length ?? 0);
+      }
+      state.scans = [];
+    }
     state.lastSyncedAt = new Date().toISOString();
     state.problem = null;
     state.wasRemoved = false;
@@ -193,8 +258,8 @@ export function cloudApi({ baseUrl, publicKey, fetch = globalThis.fetch }) {
         method: 'POST',
         headers: { apikey: publicKey, Authorization: `Bearer ${publicKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-        // Nothing about this is cached or sent with cookies.
-        cache: 'no-store', credentials: 'omit',
+        // Nothing about this is cached or sent with cookies. A call that hangs is given up on.
+        cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout(TIMEOUT),
       });
     } catch (error) {
       throw new CloudRefusal(error?.name === 'TimeoutError' || error?.name === 'AbortError' ? 'timedOut' : 'offline');

@@ -86,3 +86,24 @@ dialog .row > * { flex: 1 1 0; }
 dialog .number > button { flex: none; }
 dialog.scanner video { width: 100%; border-radius: 12px; background: #000; aspect-ratio: 3 / 4; object-fit: cover; }
 [hidden] { display: none !important; }
+
+/* The bar along the bottom: the same five places as the iPhone app. */
+body.has-tabs main { padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
+nav.tabs {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 5;
+  display: grid; grid-template-columns: repeat(5, 1fr);
+  background: var(--card); border-top: 1px solid var(--line);
+  padding: 4px 4px calc(4px + env(safe-area-inset-bottom));
+}
+nav.tabs button {
+  border: none; background: none; border-radius: 10px; min-height: 56px; padding: 4px 2px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  color: var(--soft); font-size: 12px; font-weight: 600;
+}
+nav.tabs button svg { width: 26px; height: 26px; }
+nav.tabs button[aria-current="page"] { color: var(--accent); }
+nav.tabs .dot { color: var(--bad); }
+.wide { display: block; width: 100%; }
+.good { color: var(--good); font-weight: 650; }
+.stop { border: 2px solid var(--bad); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
